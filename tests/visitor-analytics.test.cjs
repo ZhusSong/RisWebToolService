@@ -7,7 +7,6 @@ const path = require('node:path');
 const root = path.resolve(__dirname, '..') + path.sep;
 const req = createRequire(root + 'package.json');
 const ts = req('typescript');
-const { PGlite } = req('@electric-sql/pglite');
 function load(file, overrides = {}) {
   const code = ts.transpileModule(fs.readFileSync(root + file, 'utf8'), {
     compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022, esModuleInterop: true },
@@ -17,23 +16,11 @@ function load(file, overrides = {}) {
     name => name === 'server-only' ? {} : (overrides[name] ?? req(name)), mod, mod.exports);
   return mod.exports;
 }
+// Lightweight unit tests use explicit async doubles, not a SQL emulator.
+// Actual schema, retention, aggregation and rollback run in tests/integration.
 (async () => {
   const previousProxy = process.env.ANALYTICS_TRUST_PROXY;
-  const previousDatabaseUrl = process.env.DATABASE_URL;
-  // Never load the real pg Pool or use a production DSN. Run production SQL
-  // against an in-memory PostgreSQL engine; this adapter covers serial calls,
-  // not network/pool behavior or concurrency between database connections.
-  const db = new PGlite();
-  const client = {
-    async query(sql, params) {
-      return params === undefined ? (await db.exec(sql)).at(-1) : db.query(sql, params);
-    },
-    release() {},
-  };
-  const pool = { query: client.query, connect: async () => client };
-  process.env.DATABASE_URL = 'postgres://unused.invalid/in_memory_test';
   try {
-    const database = load('src/lib/postgres.ts', { pg: { Pool: function () { return pool; } } });
     const stats = load('src/lib/visitor-analytics.ts');
     const headers = value => new Headers(value === null ? {} : { 'x-real-ip': value });
     delete process.env.ANALYTICS_TRUST_PROXY;
@@ -46,85 +33,146 @@ function load(file, overrides = {}) {
       assert.equal(stats.getVisitorIp(headers(value)), null);
     }
     assert.equal(stats.getVisitorIp(new Headers({'x-forwarded-for':'192.0.2.1'})), null);
-    await database.initializeDatabase();
-    await database.initializeDatabase();
-    await stats.recordVisitorPageView(client, '192.0.2.1');
-    await stats.recordVisitorPageView(client, '192.0.2.1');
-    await stats.recordVisitorPageView(client, '2001:db8::1');
-    await client.query("INSERT INTO visitor_ip_daily(day,ip,page_views) VALUES((now() AT TIME ZONE 'Asia/Tokyo')::date - 29,'192.0.2.1',3)");
-    await client.query("INSERT INTO visitor_ip_daily(day,ip,page_views) VALUES((now() AT TIME ZONE 'Asia/Tokyo')::date - 30,'192.0.2.99',100)");
-    const result = await stats.readVisitorStats(client);
-    assert.equal(result.uniqueIps, 2);
-    assert.equal(result.pageViews, 6);
-    assert.equal(result.rows.find(x => x.ip === '192.0.2.1').pageViews, 5);
-    assert.equal((await client.query('SELECT COUNT(*)::integer AS n FROM visitor_ip_daily')).rows[0].n, 3);
-    assert.ok(result.rows.every(x => x.lastSeen.endsWith('Z')));
-    for (let i=1; i<=110; i++) await stats.recordVisitorPageView(client, '203.0.113.'+i);
-    const top = await stats.readVisitorStats(client);
-    assert.equal(top.uniqueIps, 112);
-    assert.equal(top.rows.length, 100);
-    await client.query('TRUNCATE analytics_events, visitor_ip_daily RESTART IDENTITY');
+
+    // Check PostgreSQL result conversion without starting a database.
+    const results = [
+      { rows: [] },
+      { rows: [{ uniqueIps: 1, pageViews: '3' }] },
+      { rows: [{ ip: '192.0.2.1', pageViews: '3', lastSeen: new Date('2026-12-01T00:00:00Z') }] },
+    ];
+    const visitorSummary = await stats.readVisitorStats({
+      async query() {
+        assert.ok(results.length, 'Unexpected statistics query');
+        return results.shift();
+      },
+    });
+    assert.equal(results.length, 0);
+    assert.deepEqual(visitorSummary, {
+      uniqueIps: 1, pageViews: 3, enabled: true,
+      rows: [{ ip: '192.0.2.1', pageViews: 3, lastSeen: '2026-12-01T00:00:00Z' }],
+    });
+
     const guard = load('src/lib/request-guard.ts', { './visitor-analytics': stats });
     let authenticated = false;
+    let failWrite = false;
+    let failRead = false;
+    const trace = [];
+    const poolResults = [];
+    const client = {
+      async query(sql, params) { trace.push({ sql, params }); return { rows: [] }; },
+      release() { trace.push('release'); },
+    };
+    const pool = {
+      async connect() { trace.push('connect'); return client; },
+      async query() {
+        trace.push('pool query');
+        assert.ok(poolResults.length, 'Unexpected pool query');
+        return poolResults.shift();
+      },
+    };
     const route = load('src/app/api/analytics/route.ts', {
-      '../../../lib/postgres': database,
+      '../../../lib/postgres': {
+        async initializeDatabase() { trace.push('initialize'); },
+        postgres: () => pool,
+      },
       '../../../lib/admin-auth': { isAdminAuthenticated: async () => authenticated },
-      '../../../lib/visitor-analytics': stats,
       '../../../lib/request-guard': guard,
+      '../../../lib/visitor-analytics': {
+        ...stats,
+        async pruneVisitorStats(connection) {
+          assert.equal(connection, client);
+          trace.push('prune');
+          if (failWrite) throw new Error('Simulated write failure');
+        },
+        async recordVisitorPageView(connection, ip) {
+          assert.equal(connection, client);
+          trace.push({ ip });
+        },
+        async readVisitorStats(connection) {
+          assert.equal(connection, client);
+          if (failRead) throw new Error('Simulated read failure');
+          return visitorSummary;
+        },
+      },
     });
     const denied = await route.GET();
     assert.equal(denied.status, 401);
     assert.equal(denied.headers.get('cache-control'), 'no-store');
     assert.ok(!(await denied.text()).includes('192.0.2'));
+    assert.deepEqual(trace, []);
+
     const post = (eventType, ip) => route.POST(new Request('http://localhost/api/analytics', {
-      method: 'POST', headers: { 'content-type': 'application/json', ...(ip ? {'x-real-ip':ip} : {}) },
-      body: JSON.stringify({eventType, toolName:'test', ip:'198.51.100.99'}),
+      method: 'POST', headers: { 'content-type': 'application/json', ...(ip ? {'x-real-ip': ip} : {}) },
+      body: JSON.stringify({eventType, toolName: 'test', ip: '198.51.100.99'}),
     }));
-    assert.equal((await post('page_view','192.0.2.1')).status, 200);
-    assert.equal((await post('page_view',null)).status, 200);
-    assert.equal((await post('tool_use','192.0.2.2')).status, 200);
+    assert.equal((await post('page_view', '192.0.2.1')).status, 200);
+    assert.deepEqual(trace, [
+      'initialize', 'connect', {sql: 'BEGIN', params: undefined},
+      {sql: 'INSERT INTO analytics_events (event_type, tool_name) VALUES ($1, $2)', params: ['page_view', 'test']},
+      'prune', {ip: '192.0.2.1'}, {sql: 'COMMIT', params: undefined}, 'release',
+    ]);
+    for (const [event, ip] of [['page_view', null], ['tool_use', '192.0.2.2']]) {
+      trace.length = 0;
+      assert.equal((await post(event, ip)).status, 200);
+      assert.ok(!trace.some(item => item.ip), 'Only trusted page-view IPs may be recorded');
+    }
+    delete process.env.ANALYTICS_TRUST_PROXY;
+    trace.length = 0;
+    assert.equal((await post('page_view', '192.0.2.3')).status, 200);
+    assert.ok(!trace.some(item => item.ip));
+
+    trace.length = 0;
+    const raw = body => route.POST(new Request('http://localhost/api/analytics', {method: 'POST', body}));
+    assert.equal((await raw('x'.repeat(4097))).status, 413);
+    assert.equal((await raw('{')).status, 400);
+    assert.equal((await raw('null')).status, 400);
+    assert.equal((await raw(JSON.stringify({eventType: 'tool_use', toolName: 'x'.repeat(129)}))).status, 400);
+    assert.equal((await post('invalid', null)).status, 400);
+    assert.deepEqual(trace, [], 'Invalid input must not reach the database');
+
+    process.env.ANALYTICS_TRUST_PROXY = 'true';
+    for (let i = 0; i < 60; i++) assert.equal((await post('page_view', '192.0.2.100')).status, 200);
+    trace.length = 0;
+    const limited = await post('page_view', '192.0.2.100');
+    assert.equal(limited.status, 429);
+    assert.ok(Number(limited.headers.get('retry-after')) > 0);
+    assert.deepEqual(trace, [], 'Rate-limited input must not reach the database');
+
+    failWrite = true;
+    assert.equal((await post('page_view', '192.0.2.200')).status, 500);
+    assert.deepEqual(trace.slice(-2), [{sql: 'ROLLBACK', params: undefined}, 'release']);
+    assert.ok(!trace.some(item => item.sql === 'COMMIT'));
+    failWrite = false;
+    trace.length = 0;
+    assert.equal((await post('page_view', '192.0.2.201')).status, 200);
+    assert.deepEqual(trace.slice(-2), [{sql: 'COMMIT', params: undefined}, 'release']);
+
     authenticated = true;
+    const queueReads = () => poolResults.push(
+      {rows: [{pageViews: '2', toolUses: '1'}]},
+      {rows: [{date: '2026-12-01', toolName: 'test', uses: '1'}]},
+    );
+    queueReads();
     const response = await route.GET();
     assert.equal(response.status, 200);
     assert.equal(response.headers.get('cache-control'), 'no-store');
-    const data = await response.json();
-    assert.equal(data.pageViews, 2);
-    assert.equal(data.toolUses, 1);
-    assert.equal(data.visitorStats.uniqueIps, 1);
-    assert.equal(data.visitorStats.rows[0].ip, '192.0.2.1');
-    assert.equal(data.visitorStats.rows[0].pageViews, 1);
-    assert.equal(data.timeZone, 'Asia/Tokyo');
-    const today = (await client.query("SELECT to_char(now() AT TIME ZONE 'Asia/Tokyo', 'YYYY-MM-DD') AS day")).rows[0].day;
-    assert.deepEqual(data.dailyToolUses, [{date: today, toolName: 'test', uses: 1}]);
-    delete process.env.ANALYTICS_TRUST_PROXY;
-    assert.equal((await post('page_view','192.0.2.3')).status, 200);
-    assert.equal((await stats.readVisitorStats(client)).uniqueIps, 1);
-    const countEvents = async () => (await client.query('SELECT COUNT(*)::integer AS n FROM analytics_events')).rows[0].n;
-    const rowsBefore = await countEvents();
-    const raw = body => route.POST(new Request('http://localhost/api/analytics', {method:'POST',body}));
-    assert.equal((await raw('x'.repeat(4097))).status,413);
-    assert.equal((await raw('{')).status,400);
-    assert.equal((await raw('null')).status,400);
-    assert.equal((await raw(JSON.stringify({eventType:'tool_use',toolName:'x'.repeat(129)}))).status,400);
-    assert.equal(await countEvents(),rowsBefore);
-    process.env.ANALYTICS_TRUST_PROXY = 'true';
-    for(let i=0;i<60;i++) assert.equal((await post('page_view','192.0.2.100')).status,200);
-    const limited = await post('page_view','192.0.2.100');
-    assert.equal(limited.status,429);
-    assert.ok(Number(limited.headers.get('retry-after'))>0);
-    assert.equal(await countEvents(),rowsBefore+60);
-    // Force the second write to fail and verify the first write is rolled back.
-    await client.query("ALTER TABLE visitor_ip_daily ADD CONSTRAINT reject_test_ip CHECK (ip <> '192.0.2.200')");
-    assert.equal((await post('page_view','192.0.2.200')).status, 500);
-    assert.equal(await countEvents(),rowsBefore+60);
-    assert.equal((await post('page_view','192.0.2.201')).status, 200);
-    assert.equal(await countEvents(),rowsBefore+61);
-    console.log('PASS: proxy gate, IP normalization, forged headers/body, 30-day retention, aggregation, top-100 summary, auth protection, async route integration and transaction rollback (in-memory PostgreSQL only).');
+    assert.deepEqual(await response.json(), {
+      pageViews: 2, toolUses: 1, timeZone: 'Asia/Tokyo', visitorStats: visitorSummary,
+      dailyToolUses: [{date: '2026-12-01', toolName: 'test', uses: 1}],
+    });
+    assert.equal(trace.at(-1), 'release');
+    failRead = true;
+    queueReads();
+    const failed = await route.GET();
+    assert.equal(failed.status, 500);
+    assert.equal(failed.headers.get('cache-control'), 'no-store');
+    assert.equal(trace.at(-1), 'release');
+    assert.equal(poolResults.length, 0);
+    // Guard against accidentally importing the heavy engine into this suite.
+    assert.ok(!Object.keys(require.cache).some(file => /[\\/]@electric-sql[\\/]pglite[\\/]/.test(file)));
+    console.log('PASS: analytics unit tests — IP validation, async result conversion, auth, request guards, transaction control and client release; no database engine loaded.');
   } finally {
     if (previousProxy === undefined) delete process.env.ANALYTICS_TRUST_PROXY;
     else process.env.ANALYTICS_TRUST_PROXY = previousProxy;
-    if (previousDatabaseUrl === undefined) delete process.env.DATABASE_URL;
-    else process.env.DATABASE_URL = previousDatabaseUrl;
-    await db.close();
   }
-})().catch(error => { console.error(error); process.exitCode=1; });
+})().catch(error => { console.error(error); process.exitCode = 1; });

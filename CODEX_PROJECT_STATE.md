@@ -21,6 +21,12 @@
 
 ## 最近完成的工作
 
+迁移复核（2026-12-07）：运行时 `src/`、`AI_OneAPI/history/`、`AI_OneAPI/files/` 已使用 PostgreSQL；剩余 SQLite 调用在旧库导入/备份辅助函数和旧测试中。One API v0.6.10 上游 `model/main.go` 已核对，`SQL_DSN` 必须以 `postgres://` 开头才能选择 PostgreSQL。五个相关 Python 文件语法检查通过；本次尚无 Docker/原生 PostgreSQL 17 环境，不能把静态检查、32 项常规测试和 1 项 PGlite 集成测试通过当作整站生产迁移验收。用户提供的服务器 Compose 列表只有 converter/files/history/one-api 四个旧容器，没有 postgres，One API 镜像为 v0.6.10；PM2 进程名称尚未提供。正式切换需先提交本地低内存测试修复，再停写备份、保留旧镜像与文件卷、合并私有 Compose 配置，分开构建 history/files 和主站以控制 2 GiB 服务器内存峰值，初始化空 PostgreSQL/One API schema 后导入并验收。服务器仓库可能已拉取迁移提交，因此回退不能把当前 Git HEAD 当成 SQLite 版本；最后一个迁移前提交为 `43d8e9f`，还需恢复旧 Compose 和镜像。Python 测试隔离仍待适配。
+
+最新跟进（2026-12-07，测试 OOM）：用户服务器为 1.9 GiB RAM、无 Swap；内核日志确认两次因全局 OOM 杀掉约 1.0–1.1 GiB 的 Node 测试进程。原 PGlite 统计测试在本机峰值约 1120 MiB，降低缓冲参数未明显改善。现将完整 SQL 测试保留到 `tests/integration/visitor-analytics.test.cjs`，通过 `pnpm test:postgres` 在开发机/CI 单独执行；常规 `tests/visitor-analytics.test.cjs` 使用明确的异步测试替身验证安全门禁、响应转换、事务控制及连接释放，峰值约 80 MiB，不启动数据库。新增 `pnpm test` 顺序运行常规测试，32 项通过、0 失败、0 跳过；独立 PostgreSQL 集成测试 1 项通过；ESLint、TypeScript、Next.js 生产构建均通过。此次修复尚待提交推送及服务器验证。服务器更新命令为 `cd ~/ristoolservice`、`git pull --ff-only`、`pnpm install --frozen-lockfile`、`pnpm test`，不要在该服务器运行 `pnpm test:postgres`。通过后仍需完成迁移文档中的备份、导入及服务验收；Python 测试隔离与真实 PostgreSQL 17/One API 迁移演练仍待完成。
+
+以下为上一轮修复记录，测试运行方式以本段最新跟进为准。
+
 本次跟进（2026-12-07）：服务器复现 Node 测试 30 通过、2 失败，原因是测试仍使用旧 SQLite 接口和未适配新增 PostgreSQL 导入。本地已修复 `security-entrypoints.test.cjs`、`visitor-analytics.test.cjs`；新增锁定的开发依赖 `@electric-sql/pglite`，使用内存 PostgreSQL 执行实际 schema 与统计 SQL，不连接生产数据库。保留原断言，并补充异步管理员限流拒绝、每日工具统计和事务回滚验证。完整 Node 套件现为 32 通过、0 失败、0 跳过；ESLint、TypeScript、Next.js 生产构建均通过。修复尚待提交推送及服务器拉取；SSH 先运行 `cd ~/ristoolservice`、`git pull --ff-only`、`pnpm install --frozen-lockfile`、`pnpm lint`、`pnpm exec tsc --noEmit`、`node --test tests/*.test.cjs AI_OneAPI/tests/*.test.cjs`。通过后继续迁移文档中的停写备份、导入、构建和重启流程。Python 测试隔离仍未适配，Docker/真实 PostgreSQL 17 迁移演练仍待完成，Node 测试通过不代表迁移验收完成。
 
 以下为迁移初次提交及此前功能的记录，其中初次提交的两项 Node 测试失败已由本次跟进修复。

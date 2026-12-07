@@ -62,7 +62,7 @@ Use `DATABASE_URL` in the main site's private `.env.local`. Add `POSTGRES_USER`,
    pnpm install --frozen-lockfile
    pnpm lint
    pnpm exec tsc --noEmit
-   node --test tests/*.test.cjs AI_OneAPI/tests/*.test.cjs
+   pnpm test
    pnpm build
    pm2 restart <main-site-process-name> --update-env
    ```
@@ -73,7 +73,9 @@ For a new installation there is no SQLite export. Set the environment values, st
 
 ## Verification
 
-The Node tests now support the PostgreSQL implementation. Install development dependencies before running them. The analytics test uses the pinned `@electric-sql/pglite` development dependency to execute the application's schema and queries in an isolated, in-memory PostgreSQL engine; it does not connect to `DATABASE_URL` or modify production data. It retains the IP, retention, aggregation, authentication and rate-limit checks, and verifies asynchronous routes and transaction rollback. The security-entrypoint test rejects unexpected database access and checks the asynchronous login limiter.
+Install development dependencies before running tests. `pnpm test` runs the regular Node suite sequentially to limit concurrent memory use. Its analytics unit test uses explicit asynchronous database doubles to check IP validation, result conversion, authentication, input limits, transaction control and client release; it does not load a database engine or connect to `DATABASE_URL`. These doubles do not evaluate SQL.
+
+The complete SQL test is retained at `tests/integration/visitor-analytics.test.cjs` and runs with `pnpm test:postgres`. It uses the pinned `@electric-sql/pglite` development dependency to execute the application's schema and queries in an isolated, in-memory PostgreSQL engine, including retention, aggregation and real transaction rollback. Run it on a development machine or CI with sufficient spare memory before deployment. Its measured process peak was about 1.1 GiB on the development machine; the production server (1.9 GiB RAM, no swap) killed the old combined test with OOM. Do not run this integration command alongside production services on that server. No test is silently skipped: the unit and integration suites have separate explicit commands.
 
 These tests do not verify the networked `pg` connection pool, multi-connection concurrency, the One API image or migration of production snapshots. Rehearse those against a separate PostgreSQL 17 instance before production cutover.
 
@@ -81,7 +83,9 @@ These tests do not verify the networked `pg` connection pool, multi-connection c
 pnpm install --frozen-lockfile
 pnpm lint
 pnpm exec tsc --noEmit
-node --test tests/*.test.cjs AI_OneAPI/tests/*.test.cjs
+pnpm test
+# Development machine / CI only, before deployment:
+pnpm test:postgres
 pnpm build
 ```
 

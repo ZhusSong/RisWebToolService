@@ -6,7 +6,9 @@
     "dev": "next dev",
     "build": "next build",
     "start": "next start --hostname 127.0.0.1",
-    "lint": "eslint"
+    "lint": "eslint",
+    "test": "node --test --test-concurrency=1 tests/*.test.cjs AI_OneAPI/tests/*.test.cjs",
+    "test:postgres": "node --test --test-concurrency=1 tests/integration/*.test.cjs"
   },
   "dependencies": {
     "jose": "^6.2.12",

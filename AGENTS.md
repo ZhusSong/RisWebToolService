@@ -48,13 +48,21 @@ pnpm.cmd install --frozen-lockfile
 pnpm.cmd dev
 pnpm.cmd lint
 pnpm.cmd exec tsc --noEmit
-node --test tests/*.test.cjs AI_OneAPI/tests/*.test.cjs
+pnpm.cmd test
+pnpm.cmd test:postgres
 pnpm.cmd build
 pnpm.cmd start
 ```
 
 The development URL is `http://localhost:3000`. A production build must pass
 TypeScript, ESLint, tests, and `next build` before a change is considered done.
+
+`pnpm test` runs the regular Node tests sequentially without starting a database.
+`pnpm test:postgres` runs the separate PGlite SQL integration tests on a development
+machine or CI with sufficient spare memory (measured around 1.1 GiB peak for this
+test process). Run both for code validation. On the 2 GiB production server, use
+only `pnpm test` for the regular deployment check; do not start PGlite alongside
+live services. Passing unit tests alone does not validate SQL or the migration.
 
 ## Environment and data
 
