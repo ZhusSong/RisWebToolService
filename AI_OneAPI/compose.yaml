@@ -1,5 +1,27 @@
 name: ristool-ai
 services:
+  oneapi-db-tools:
+    image: postgres:17-alpine
+    profiles: ["maintenance"]
+    environment:
+      PGDATABASE: ${ONE_API_POSTGRES_DSN:?Missing One API PostgreSQL DSN}
+  postgres:
+    image: postgres:17-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:?Missing PostgreSQL user}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?Missing PostgreSQL password}
+      POSTGRES_DB: postgres
+    ports:
+      - "127.0.0.1:5432:5432"
+    volumes:
+      - postgres-data:/var/lib/postgresql/data
+      - ./postgres/init.sql:/docker-entrypoint-initdb.d/init.sql:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U \"$$POSTGRES_USER\" -d \"$$POSTGRES_DB\""]
+      interval: 10s
+      timeout: 5s
+      retries: 10
   converter:
     build:
       context: ./files
@@ -26,9 +48,13 @@ services:
   files:
     build: ./files
     restart: unless-stopped
+    depends_on:
+      postgres:
+        condition: service_healthy
     ports:
       - "127.0.0.1:3003:3003"
     environment:
+      DATABASE_URL: ${AI_POSTGRES_DSN:?Missing AI PostgreSQL DSN}
       ONE_API_URL: http://one-api:3000
       PUBLIC_ORIGIN: https://ai.ristoolweb.com
       HISTORY_URL: http://history:3002
@@ -57,9 +83,13 @@ services:
   history:
     build: ./history
     restart: unless-stopped
+    depends_on:
+      postgres:
+        condition: service_healthy
     ports:
       - "127.0.0.1:3002:3002"
     environment:
+      DATABASE_URL: ${AI_POSTGRES_DSN:?Missing AI PostgreSQL DSN}
       ONE_API_URL: http://one-api:3000
       PUBLIC_ORIGIN: https://ai.ristoolweb.com
       FILES_URL: http://files:3003
@@ -79,14 +109,17 @@ services:
   one-api:
     image: ${ONE_API_IMAGE:?Run scripts/manage.py init first}
     restart: unless-stopped
+    depends_on:
+      postgres:
+        condition: service_healthy
     ports:
       - "127.0.0.1:3001:3000"
     environment:
+      SQL_DSN: ${ONE_API_POSTGRES_DSN:?Missing One API PostgreSQL DSN}
       TZ: Asia/Tokyo
       SESSION_SECRET: ${SESSION_SECRET:?Missing session secret}
-      SQLITE_PATH: /data/one-api.db
-      SQL_MAX_OPEN_CONNS: "1"
-      SQL_MAX_IDLE_CONNS: "1"
+      SQL_MAX_OPEN_CONNS: "10"
+      SQL_MAX_IDLE_CONNS: "2"
       RELAY_TIMEOUT: "300"
     volumes:
       - ./data:/data
@@ -107,5 +140,6 @@ services:
       retries: 3
       start_period: 30s
 volumes:
+  postgres-data:
   history-data:
   artifact-data:

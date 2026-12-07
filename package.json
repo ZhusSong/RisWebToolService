@@ -9,12 +9,12 @@
     "lint": "eslint"
   },
   "dependencies": {
-    "better-sqlite3": "^13.0.3",
     "jose": "^6.2.12",
     "kuroshiro": "^1.2.0",
     "kuroshiro-analyzer-kuromoji": "^1.1.0",
     "mammoth": "^1.12.3",
     "next": "16.3.5",
+    "pg": "^8.23.1",
     "pinyin-pro": "^3.29.4",
     "react": "19.2.8",
     "react-dom": "19.2.8",
@@ -22,9 +22,11 @@
     "three": "^0.186.1"
   },
   "devDependencies": {
+    "better-sqlite3": "^13.0.3",
     "@tailwindcss/postcss": "^4",
     "@types/better-sqlite3": "^9.6.0",
     "@types/node": "^20",
+    "@types/pg": "^8.23.1",
     "@types/react": "^19",
     "@types/react-dom": "^19",
     "@types/three": "^0.186.0",

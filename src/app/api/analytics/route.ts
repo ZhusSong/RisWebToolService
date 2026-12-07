@@ -1,31 +1,13 @@
-import Database from "better-sqlite3";
-import { mkdirSync } from "node:fs";
-import path from "node:path";
+import { initializeDatabase, postgres } from "../../../lib/postgres";
 import { isAdminAuthenticated } from "../../../lib/admin-auth";
 import { requestRetryAfter, readLimitedJson, RequestBodyError } from "../../../lib/request-guard";
 
 import {
-    getVisitorIp, initializeVisitorStats, pruneVisitorStats,
+    getVisitorIp, pruneVisitorStats,
     recordVisitorPageView, readVisitorStats,
 } from "../../../lib/visitor-analytics";
 
 export const runtime = "nodejs";
-
-const dataDirectory = path.join(process.cwd(), "data");
-mkdirSync(dataDirectory, { recursive: true });
-
-const database = new Database(path.join(dataDirectory, "analytics.db"), { timeout: 5_000 });
-
-database.exec(`
-    CREATE TABLE IF NOT EXISTS analytics_events (
-        id INTEGER PRIMARY KEY AUTOINCREMENT,
-        event_type TEXT NOT NULL,
-        tool_name TEXT,
-        created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
-    )
-`);
-
-initializeVisitorStats(database);
 
 export async function POST(request: Request) {
     const retry = requestRetryAfter("analytics", request.headers);
@@ -55,13 +37,18 @@ export async function POST(request: Request) {
         }
 
         const ip = eventType === "page_view" ? getVisitorIp(request.headers) : null;
-        database.transaction(() => {
-            database.prepare(
-                "INSERT INTO analytics_events (event_type, tool_name) VALUES (?, ?)"
-            ).run(eventType, toolName);
-            pruneVisitorStats(database);
-            if (ip) recordVisitorPageView(database, ip);
-        })();
+        await initializeDatabase();
+        const client = await postgres().connect();
+        try {
+            await client.query("BEGIN");
+            await client.query("INSERT INTO analytics_events (event_type, tool_name) VALUES ($1, $2)", [eventType, toolName]);
+            await pruneVisitorStats(client);
+            if (ip) await recordVisitorPageView(client, ip);
+            await client.query("COMMIT");
+        } catch (error) {
+            await client.query("ROLLBACK");
+            throw error;
+        } finally { client.release(); }
 
         return Response.json({ ok: true });
     } catch {
@@ -83,43 +70,38 @@ export async function GET() {
             );
         }
 
-        const totals = database.prepare(`
+        await initializeDatabase();
+        const totals = await postgres().query(`
             SELECT
-                COUNT(CASE WHEN event_type = 'page_view' THEN 1 END) AS pageViews,
-                COUNT(CASE WHEN event_type = 'tool_use' THEN 1 END) AS toolUses
+                COUNT(*) FILTER (WHERE event_type = 'page_view')::text AS "pageViews",
+                COUNT(*) FILTER (WHERE event_type = 'tool_use')::text AS "toolUses"
             FROM analytics_events
-        `).get() as {
-            pageViews: number;
-            toolUses: number;
-        };
+        `);
 
-        const dailyToolUses = database.prepare(`
+        const dailyToolUses = await postgres().query(`
     SELECT
-        date(created_at, '+9 hours') AS date,
-        COALESCE(NULLIF(tool_name, ''), '未命名工具') AS toolName,
+        to_char(created_at AT TIME ZONE 'Asia/Tokyo', 'YYYY-MM-DD') AS date,
+        COALESCE(NULLIF(tool_name, ''), '未命名工具') AS "toolName",
         COUNT(*) AS uses
     FROM analytics_events
     WHERE event_type = 'tool_use'
-      AND created_at >= datetime(
-          'now', '+9 hours', 'start of day', '-29 days', '-9 hours'
-      )
-      AND created_at < datetime(
-          'now', '+9 hours', 'start of day', '+1 day', '-9 hours'
-      )
-    GROUP BY date(created_at, '+9 hours'),
+      AND created_at >= (((now() AT TIME ZONE 'Asia/Tokyo')::date - 29)::timestamp AT TIME ZONE 'Asia/Tokyo')
+      AND created_at < ((((now() AT TIME ZONE 'Asia/Tokyo')::date + 1)::timestamp) AT TIME ZONE 'Asia/Tokyo')
+    GROUP BY to_char(created_at AT TIME ZONE 'Asia/Tokyo', 'YYYY-MM-DD'),
              COALESCE(NULLIF(tool_name, ''), '未命名工具')
-    ORDER BY date DESC, uses DESC, toolName ASC
-`).all() as {
-            date: string;
-            toolName: string;
-            uses: number;
-        }[];
+    ORDER BY date DESC, uses DESC, "toolName" ASC
+`);
+        const client = await postgres().connect();
+        let visitorStats;
+        try { visitorStats = await readVisitorStats(client); }
+        finally { client.release(); }
 
         return Response.json(
             {
-                ...totals,
-                dailyToolUses,
-                visitorStats: readVisitorStats(database),
+                pageViews: Number(totals.rows[0].pageViews),
+                toolUses: Number(totals.rows[0].toolUses),
+                dailyToolUses: dailyToolUses.rows.map(row => ({ ...row, uses: Number(row.uses) })),
+                visitorStats,
                 timeZone: "Asia/Tokyo",
             },
             { headers }

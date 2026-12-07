@@ -1,62 +1,30 @@
 import "server-only";
+import { initializeDatabase, postgres } from "./postgres";
 
-import Database from "better-sqlite3";
-import { mkdirSync } from "node:fs";
-import path from "node:path";
-
-const dataDirectory = path.join(process.cwd(), "data");
-mkdirSync(dataDirectory, { recursive: true });
-
-const database = new Database(
-    path.join(dataDirectory, "admin-auth.db")
-);
-
-database.exec(`
-    CREATE TABLE IF NOT EXISTS admin_login_limit (
-        id INTEGER PRIMARY KEY CHECK (id = 1),
-        window_started_at INTEGER NOT NULL,
-        attempts INTEGER NOT NULL
-    )
-`);
-
-const checkAndRecordAttempt = database.transaction((): boolean => {
-    const now = Date.now();
-    const windowMs = 15 * 60 * 1000;
-
-    const row = database.prepare(`
-        SELECT window_started_at, attempts
-        FROM admin_login_limit
-        WHERE id = 1
-    `).get() as {
-        window_started_at: number;
-        attempts: number;
-    } | undefined;
-
-    if (!row || now - row.window_started_at >= windowMs) {
-        database.prepare(`
-            INSERT INTO admin_login_limit (id, window_started_at, attempts)
-            VALUES (1, ?, 1)
-            ON CONFLICT(id) DO UPDATE SET
-                window_started_at = excluded.window_started_at,
-                attempts = 1
-        `).run(now);
-
+export async function allowAdminLoginAttempt(): Promise<boolean> {
+    await initializeDatabase();
+    const client = await postgres().connect();
+    try {
+        await client.query("BEGIN");
+        await client.query("SELECT pg_advisory_xact_lock(711001)");
+        const now = Date.now();
+        const result = await client.query<{ window_started_at: string; attempts: number }>(
+            "SELECT window_started_at, attempts FROM admin_login_limit WHERE id = 1"
+        );
+        const row = result.rows[0];
+        const fresh = !row || now - Number(row.window_started_at) >= 15 * 60_000;
+        if (!fresh && row.attempts >= 10) {
+            await client.query("COMMIT");
+            return false;
+        }
+        await client.query(`INSERT INTO admin_login_limit (id, window_started_at, attempts)
+            VALUES (1, $1, $2) ON CONFLICT (id) DO UPDATE SET
+            window_started_at = EXCLUDED.window_started_at, attempts = EXCLUDED.attempts`,
+            [fresh ? now : Number(row.window_started_at), fresh ? 1 : row.attempts + 1]);
+        await client.query("COMMIT");
         return true;
-    }
-
-    if (row.attempts >= 10) {
-        return false;
-    }
-
-    database.prepare(`
-        UPDATE admin_login_limit
-        SET attempts = attempts + 1
-        WHERE id = 1
-    `).run();
-
-    return true;
-});
-
-export function allowAdminLoginAttempt(): boolean {
-    return checkAndRecordAttempt.immediate();
+    } catch (error) {
+        await client.query("ROLLBACK");
+        throw error;
+    } finally { client.release(); }
 }

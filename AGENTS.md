@@ -30,8 +30,8 @@ statistics area.
 - `src/messages/`: all user-facing translations. Keep every locale complete.
 - `tests/`: Node test-runner coverage for security, i18n, analytics, and model
   import behavior.
-- `AI_OneAPI/`: Docker Compose services for One API, history, file processing,
-  and document conversion. The public Next.js conversion route calls the local
+- `AI_OneAPI/`: Docker Compose services for PostgreSQL, One API, history, file
+  processing, and document conversion. The public Next.js conversion route calls the local
   converter on `127.0.0.1:3004`.
 - `deploy/`: nginx production configuration and guard scripts.
 
@@ -67,10 +67,12 @@ Local secrets belong in `.env.local`, which is ignored by Git. Use
 - `GOOGLE_TRANSLATE_API_KEY`
 - `TRANSLATION_MONTHLY_LIMIT`
 - `ANALYTICS_TRUST_PROXY`
+- `DATABASE_URL`
 
-Runtime SQLite databases are created under `data/` and must not be committed.
-`AI_OneAPI/.env` and its persistent data are also local-only. Docker Desktop is
-required to run the complete `AI_OneAPI` stack.
+PostgreSQL is the runtime database. The old SQLite files are migration backups
+and must not be committed. See `POSTGRES_MIGRATION.md` before deploying the
+database change. `AI_OneAPI/.env` and its persistent data are also local-only.
+Docker Desktop is required to run the complete `AI_OneAPI` stack.
 
 ## Engineering constraints
 

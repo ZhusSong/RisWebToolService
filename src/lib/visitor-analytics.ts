@@ -1,5 +1,5 @@
 import "server-only";
-import type Database from "better-sqlite3";
+import type { PoolClient } from "pg";
 import { isIP } from "node:net";
 
 // Enable only when Nginx overwrites X-Real-IP and the backend is not public.
@@ -22,52 +22,43 @@ export function getVisitorIp(headers: Headers): string | null {
     return [high >> 8, high & 255, low >> 8, low & 255].join(".");
 }
 
-export function initializeVisitorStats(db: Database.Database) {
-    db.exec(`
-        CREATE TABLE IF NOT EXISTS visitor_ip_daily (
-            day TEXT NOT NULL,
-            ip TEXT NOT NULL,
-            page_views INTEGER NOT NULL DEFAULT 1,
-            last_seen TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
-            PRIMARY KEY (day, ip)
-        )
-    `);
+export async function pruneVisitorStats(db: PoolClient) {
+    await db.query("DELETE FROM visitor_ip_daily WHERE day < (now() AT TIME ZONE 'Asia/Tokyo')::date - 29");
 }
 
-export function pruneVisitorStats(db: Database.Database) {
-    db.prepare("DELETE FROM visitor_ip_daily WHERE day < date('now', '+9 hours', '-29 days')").run();
-}
-
-export function recordVisitorPageView(db: Database.Database, ip: string) {
-    db.prepare(`
+export async function recordVisitorPageView(db: PoolClient, ip: string) {
+    await db.query(`
         INSERT INTO visitor_ip_daily (day, ip)
-        VALUES (date('now', '+9 hours'), ?)
+        VALUES ((now() AT TIME ZONE 'Asia/Tokyo')::date, $1)
         ON CONFLICT(day, ip) DO UPDATE SET
-            page_views = page_views + 1,
-            last_seen = CURRENT_TIMESTAMP
-    `).run(ip);
+            page_views = visitor_ip_daily.page_views + 1,
+            last_seen = now()
+    `, [ip]);
 }
 
-export function readVisitorStats(db: Database.Database) {
-    return db.transaction(() => {
-        pruneVisitorStats(db);
-        const summary = db.prepare(`
-            SELECT COUNT(DISTINCT ip) AS uniqueIps,
-                   COALESCE(SUM(page_views), 0) AS pageViews
+export async function readVisitorStats(db: PoolClient) {
+        await pruneVisitorStats(db);
+        const summary = await db.query(`
+            SELECT COUNT(DISTINCT ip)::integer AS "uniqueIps",
+                   COALESCE(SUM(page_views), 0)::text AS "pageViews"
             FROM visitor_ip_daily
-            WHERE day >= date('now', '+9 hours', '-29 days')
-              AND day <= date('now', '+9 hours')
-        `).get() as { uniqueIps: number; pageViews: number };
-        const rows = db.prepare(`
-            SELECT ip, SUM(page_views) AS pageViews,
-                   strftime('%Y-%m-%dT%H:%M:%SZ', MAX(last_seen)) AS lastSeen
+            WHERE day >= (now() AT TIME ZONE 'Asia/Tokyo')::date - 29
+              AND day <= (now() AT TIME ZONE 'Asia/Tokyo')::date
+        `);
+        const rows = await db.query(`
+            SELECT ip, SUM(page_views)::text AS "pageViews",
+                   MAX(last_seen) AS "lastSeen"
             FROM visitor_ip_daily
-            WHERE day >= date('now', '+9 hours', '-29 days')
-              AND day <= date('now', '+9 hours')
+            WHERE day >= (now() AT TIME ZONE 'Asia/Tokyo')::date - 29
+              AND day <= (now() AT TIME ZONE 'Asia/Tokyo')::date
             GROUP BY ip
             ORDER BY MAX(last_seen) DESC, ip ASC
             LIMIT 100
-        `).all() as { ip: string; pageViews: number; lastSeen: string }[];
-        return { ...summary, rows, enabled: visitorTrackingEnabled() };
-    })();
+        `);
+        return {
+            uniqueIps: summary.rows[0].uniqueIps,
+            pageViews: Number(summary.rows[0].pageViews),
+            rows: rows.rows.map(row => ({ ip: row.ip as string, pageViews: Number(row.pageViews), lastSeen: (row.lastSeen as Date).toISOString().replace('.000Z', 'Z') })),
+            enabled: visitorTrackingEnabled(),
+        };
 }

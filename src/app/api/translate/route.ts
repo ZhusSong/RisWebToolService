@@ -1,7 +1,5 @@
 import { requestRetryAfter, readLimitedJson, RequestBodyError } from "../../../lib/request-guard";
-import Database from "better-sqlite3";
-import { mkdirSync } from "node:fs";
-import path from "node:path";
+import { initializeDatabase, postgres } from "../../../lib/postgres";
 import {
     MAX_TRANSLATION_CHARACTERS,
     reserveTranslationUsage,
@@ -30,36 +28,12 @@ function isRecord(value: unknown): value is Record<string, unknown> {
     return typeof value === "object" && value !== null;
 }
 
-let analyticsDatabase: Database.Database | undefined;
-
-function recordSuccessfulTranslation() {
-    if (!analyticsDatabase) {
-        const directory = path.join(process.cwd(), "data");
-        mkdirSync(directory, { recursive: true });
-
-        const connection = new Database(
-            path.join(directory, "analytics.db"),
-            { timeout: 5_000 }
-        );
-
-        connection.exec(`
-            CREATE TABLE IF NOT EXISTS analytics_events (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                event_type TEXT NOT NULL,
-                tool_name TEXT,
-                created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
-            )
-        `);
-
-        analyticsDatabase = connection;
-    }
-
-    analyticsDatabase
-        .prepare(
-            `INSERT INTO analytics_events (event_type, tool_name)
-             VALUES (?, ?)`
-        )
-        .run("tool_use", "文本翻译");
+async function recordSuccessfulTranslation() {
+    await initializeDatabase();
+    await postgres().query(
+        "INSERT INTO analytics_events (event_type, tool_name) VALUES ($1, $2)",
+        ["tool_use", "文本翻译"]
+    );
 }
 
 export async function POST(request: Request) {
@@ -113,10 +87,10 @@ export async function POST(request: Request) {
         return fail("unavailable", 503);
     }
 
-    let refundUsage: (() => void) | undefined;
+    let refundUsage: (() => Promise<void>) | undefined;
 
     try {
-        const reservation = reserveTranslationUsage(characters);
+        const reservation = await reserveTranslationUsage(characters);
 
         if (!reservation.ok) {
             return fail(reservation.error, 429);
@@ -185,7 +159,7 @@ export async function POST(request: Request) {
         translationSucceeded = true;
 
         try {
-            recordSuccessfulTranslation();
+            await recordSuccessfulTranslation();
         } catch {
             // 统计写入失败时仍返回译文，避免用户重复翻译。
             console.error("Translation analytics write failed.");
@@ -237,7 +211,7 @@ export async function POST(request: Request) {
         // 包括 Google 报错、超时、断网和无效响应。
         if (!translationSucceeded && refundUsage) {
             try {
-                refundUsage();
+                await refundUsage();
             } catch {
                 console.error("Translation quota refund failed.");
             }

@@ -1,16 +1,15 @@
 """Cookie-authenticated, account-scoped conversation storage."""
 import json
 import os
-import sqlite3
+import psycopg
+from psycopg.rows import dict_row
 import time
 import uuid
 import urllib.request
 import re
-from contextlib import closing
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from pathlib import Path
 
-DB = os.environ.get('HISTORY_DB', '/data/history.db')
+DATABASE_URL = os.environ.get('DATABASE_URL', '')
 UPSTREAM = os.environ.get('ONE_API_URL', 'http://one-api:3000')
 ORIGIN = os.environ.get('PUBLIC_ORIGIN', 'https://ai.ristoolweb.com')
 MODEL_ID = re.compile(r'^[A-Za-z0-9][A-Za-z0-9._-]{0,99}$')
@@ -33,12 +32,12 @@ def remove_artifacts(owner, conversation):
         pass
 
 def init_db():
-    Path(DB).parent.mkdir(parents=True, exist_ok=True)
-    with closing(sqlite3.connect(DB)) as db:
-        db.execute('PRAGMA journal_mode=WAL')
-        db.execute('CREATE TABLE IF NOT EXISTS conversations (id TEXT PRIMARY KEY, owner INTEGER NOT NULL, title TEXT NOT NULL, model TEXT NOT NULL, messages TEXT NOT NULL, revision INTEGER NOT NULL, updated INTEGER NOT NULL)')
+    if not DATABASE_URL:
+        raise RuntimeError('DATABASE_URL is required')
+    with psycopg.connect(DATABASE_URL) as db:
+        db.execute('SELECT pg_advisory_xact_lock(711005)')
+        db.execute('CREATE TABLE IF NOT EXISTS conversations (id TEXT PRIMARY KEY, owner INTEGER NOT NULL, title TEXT NOT NULL, model TEXT NOT NULL, messages TEXT NOT NULL, revision INTEGER NOT NULL, updated BIGINT NOT NULL)')
         db.execute('CREATE INDEX IF NOT EXISTS owner_updated ON conversations(owner, updated DESC)')
-        db.commit()
 
 def identity(cookie):
     if not cookie:
@@ -147,21 +146,20 @@ class Handler(BaseHTTPRequestHandler):
                 data = json.loads(self.rfile.read(size))
                 if not isinstance(data, dict):
                     raise ValueError('请求格式无效')
-            with closing(sqlite3.connect(DB, timeout=10)) as db:
-                db.row_factory = sqlite3.Row
+            with psycopg.connect(DATABASE_URL, row_factory=dict_row) as db:
                 if self.command == 'GET' and not cid:
-                    rows = db.execute('SELECT id,title,model,revision,updated FROM conversations WHERE owner=? ORDER BY updated DESC', (owner,)).fetchall()
+                    rows = db.execute('SELECT id,title,model,revision,updated FROM conversations WHERE owner=%s ORDER BY updated DESC', (owner,)).fetchall()
                     return self.reply(200, {'user_id': owner, 'items': [dict(row) for row in rows]})
                 if self.command == 'POST' and not cid:
                     title, model, messages = validate(data)
-                    db.execute('BEGIN IMMEDIATE')
-                    if db.execute('SELECT count(*) FROM conversations WHERE owner=?', (owner,)).fetchone()[0] >= 200:
+                    db.execute('SELECT pg_advisory_xact_lock(%s)', (owner,))
+                    if db.execute('SELECT count(*) AS count FROM conversations WHERE owner=%s', (owner,)).fetchone()['count'] >= 200:
                         return self.reply(409, {'error': '最多保存 200 个会话，请删除不需要的记录。'})
                     cid = str(uuid.uuid4())
-                    db.execute('INSERT INTO conversations VALUES (?,?,?,?,?,?,?)', (cid, owner, title, model, messages, 1, time.time_ns() // 1000000))
+                    db.execute('INSERT INTO conversations VALUES (%s,%s,%s,%s,%s,%s,%s)', (cid, owner, title, model, messages, 1, time.time_ns() // 1000000))
                     db.commit()
                     return self.reply(201, {'id': cid, 'revision': 1, 'user_id': owner})
-                row = db.execute('SELECT * FROM conversations WHERE id=? AND owner=?', (cid, owner)).fetchone()
+                row = db.execute('SELECT * FROM conversations WHERE id=%s AND owner=%s', (cid, owner)).fetchone()
                 if not row:
                     return self.reply(404, {'error': '会话不存在或不属于当前账号。'})
                 if self.command == 'GET':
@@ -174,9 +172,9 @@ class Handler(BaseHTTPRequestHandler):
                     raise ValueError('缺少版本')
                 if self.command == 'PUT':
                     title, model, messages = validate(data)
-                    cursor = db.execute('UPDATE conversations SET title=?,model=?,messages=?,revision=revision+1,updated=? WHERE id=? AND owner=? AND revision=?', (title, model, messages, time.time_ns() // 1000000, cid, owner, data['revision']))
+                    cursor = db.execute('UPDATE conversations SET title=%s,model=%s,messages=%s,revision=revision+1,updated=%s WHERE id=%s AND owner=%s AND revision=%s', (title, model, messages, time.time_ns() // 1000000, cid, owner, data['revision']))
                 elif self.command == 'DELETE':
-                    cursor = db.execute('DELETE FROM conversations WHERE id=? AND owner=? AND revision=?', (cid, owner, data['revision']))
+                    cursor = db.execute('DELETE FROM conversations WHERE id=%s AND owner=%s AND revision=%s', (cid, owner, data['revision']))
                 else:
                     return self.reply(405, {'error': '不支持此操作。'})
                 if not cursor.rowcount:

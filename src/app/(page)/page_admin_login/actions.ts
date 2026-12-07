@@ -35,7 +35,7 @@ export async function loginAdmin(
     }
 
     try {
-        if (!allowAdminLoginAttempt()) {
+        if (!(await allowAdminLoginAttempt())) {
             return { error: "登录尝试次数过多，请在当前 15 分钟窗口结束后重试。" };
         }
 

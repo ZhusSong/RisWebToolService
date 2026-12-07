@@ -1,4 +1,4 @@
-"""Local deployment preparation and consistent SQLite backup; never prints secrets."""
+"""Prepare local deployment and check or back up the configured One API PostgreSQL database."""
 import argparse
 from contextlib import closing
 import datetime
@@ -6,6 +6,7 @@ import os
 from pathlib import Path
 import secrets
 import sqlite3
+import subprocess
 
 ROOT = Path(__file__).resolve().parents[1]
 REQUIRED = {"users", "tokens", "channels", "options", "logs"}
@@ -28,7 +29,11 @@ def init():
         raise RuntimeError(".env already exists; refusing to replace the session secret.")
     for name in ("data", "backups"):
         (ROOT / name).mkdir(mode=0o700, exist_ok=True)
+    password = secrets.token_hex(32)
     data = ("ONE_API_IMAGE=ghcr.io/songquanpeng/one-api:v0.6.10\n"
+            f"POSTGRES_USER=ristool\nPOSTGRES_PASSWORD={password}\n"
+            f"AI_POSTGRES_DSN=postgres://ristool:{password}@postgres:5432/ristool_ai\n"
+            f"ONE_API_POSTGRES_DSN=postgres://ristool:{password}@postgres:5432/ristool_oneapi\n"
             f"SESSION_SECRET={secrets.token_hex(32)}\n")
     fd = os.open(target, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
     with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as output:
@@ -54,6 +59,37 @@ def backup(source, folder):
     return target
 
 
+def pg_tool(*args, stdout=None):
+    return subprocess.run(
+        ['docker', 'compose', 'run', '--rm', '--no-deps', '-T', 'oneapi-db-tools',
+         'sh', '-ec', 'exec "$@" --dbname="$PGDATABASE"', 'pg-client', *args],
+        cwd=ROOT, stdout=stdout, check=True)
+
+
+def check_postgres():
+    result = pg_tool('psql', '-XAt', '-v', 'ON_ERROR_STOP=1', '-c',
+                     'SELECT table_name FROM information_schema.tables WHERE table_schema=current_schema()',
+                     stdout=subprocess.PIPE)
+    if not REQUIRED.issubset(result.stdout.decode().splitlines()):
+        raise RuntimeError('One API PostgreSQL schema is incomplete')
+
+
+def backup_postgres():
+    check_postgres()
+    folder = ROOT / 'backups'
+    folder.mkdir(mode=0o700, exist_ok=True)
+    stamp = datetime.datetime.now(datetime.timezone.utc).strftime('%Y%m%dT%H%M%S%fZ')
+    path = folder / f'one-api-{stamp}.dump'
+    with os.fdopen(os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600), 'wb') as output:
+        try:
+            pg_tool('pg_dump', '--format=custom', stdout=output)
+        except BaseException:
+            output.close()
+            path.unlink()
+            raise
+    return path
+
+
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("command", choices=["init", "check-db", "backup"])
@@ -62,9 +98,9 @@ if __name__ == "__main__":
         if args.command == "init":
             init()
         elif args.command == "check-db":
-            inspect_db(ROOT / "data/one-api.db")
-            print("SQLite integrity and required tables: OK (no user data printed).")
+            check_postgres()
+            print("One API PostgreSQL schema: OK")
         else:
-            print("Backup created:", backup(ROOT / "data/one-api.db", ROOT / "backups"))
-    except (RuntimeError, OSError, sqlite3.Error) as error:
+            print("Backup created:", backup_postgres())
+    except (RuntimeError, OSError, subprocess.CalledProcessError) as error:
         parser.exit(1, str(error) + "\n")

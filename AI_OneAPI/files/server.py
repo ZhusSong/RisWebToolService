@@ -201,6 +201,7 @@ class Handler(BaseHTTPRequestHandler):
             SLOT.release()
 
 if __name__ == '__main__':
+    artifact_store.init_db()
     def clean_forever():
         while True:
             try:

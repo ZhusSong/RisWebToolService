@@ -2,13 +2,13 @@
 import base64
 import os
 import re
-import sqlite3
+import psycopg
 import time
 import uuid
-from contextlib import closing
 from pathlib import Path
 
 ROOT = Path(os.getenv('ARTIFACT_DIR', '/data/artifacts'))
+DATABASE_URL = os.getenv('DATABASE_URL', '')
 TTL = 24 * 60 * 60
 MAX_USER_BYTES = 100 * 1024 * 1024
 MAX_TOTAL_BYTES = 2 * 1024 * 1024 * 1024
@@ -17,21 +17,24 @@ ID = re.compile(r'^[0-9a-f]{32}$')
 
 
 def connect():
+    if not DATABASE_URL:
+        raise RuntimeError('DATABASE_URL is required')
+    return psycopg.connect(DATABASE_URL, connect_timeout=5)
+
+
+def init_db():
     ROOT.mkdir(parents=True, exist_ok=True)
-    db = sqlite3.connect(ROOT / 'index.db', timeout=10)
-    db.execute('CREATE TABLE IF NOT EXISTS artifacts (id TEXT PRIMARY KEY, owner INTEGER NOT NULL, conversation TEXT NOT NULL, name TEXT NOT NULL, mime TEXT NOT NULL, size INTEGER NOT NULL, expires INTEGER NOT NULL)')
-    db.execute('CREATE INDEX IF NOT EXISTS artifacts_expiry ON artifacts(expires)')
-    db.execute('CREATE INDEX IF NOT EXISTS artifacts_conversation ON artifacts(owner, conversation)')
-    db.commit()
-    return db
+    with connect() as db:
+        db.execute('SELECT pg_advisory_xact_lock(711004)')
+        db.execute('CREATE TABLE IF NOT EXISTS artifacts (id TEXT PRIMARY KEY, owner INTEGER NOT NULL, conversation TEXT NOT NULL, name TEXT NOT NULL, mime TEXT NOT NULL, size BIGINT NOT NULL, expires BIGINT NOT NULL)')
+        db.execute('CREATE INDEX IF NOT EXISTS artifacts_expiry ON artifacts(expires)')
+        db.execute('CREATE INDEX IF NOT EXISTS artifacts_conversation ON artifacts(owner, conversation)')
 
 
 def cleanup(now=None):
     now = int(time.time()) if now is None else now
-    with closing(connect()) as db:
-        rows = db.execute('SELECT id FROM artifacts WHERE expires<=?', (now,)).fetchall()
-        db.execute('DELETE FROM artifacts WHERE expires<=?', (now,))
-        db.commit()
+    with connect() as db:
+        rows = db.execute('DELETE FROM artifacts WHERE expires<=%s RETURNING id', (now,)).fetchall()
     for (identifier,) in rows:
         (ROOT / identifier).unlink(missing_ok=True)
     return len(rows)
@@ -50,12 +53,12 @@ def save(owner, conversation, artifact):
     now = int(time.time())
     cleanup(now)
     identifier = uuid.uuid4().hex
-    with closing(connect()) as db:
-        db.execute('BEGIN IMMEDIATE')
-        used = db.execute('SELECT COALESCE(SUM(size),0) FROM artifacts WHERE owner=? AND expires>?', (owner, now)).fetchone()[0]
+    with connect() as db:
+        db.execute('SELECT pg_advisory_xact_lock(711003)')
+        used = db.execute('SELECT COALESCE(SUM(size),0) FROM artifacts WHERE owner=%s AND expires>%s', (owner, now)).fetchone()[0]
         if used + len(raw) > MAX_USER_BYTES:
             raise ValueError('临时文件空间已满，请等待旧文件过期')
-        total = db.execute('SELECT COALESCE(SUM(size),0) FROM artifacts WHERE expires>?', (now,)).fetchone()[0]
+        total = db.execute('SELECT COALESCE(SUM(size),0) FROM artifacts WHERE expires>%s', (now,)).fetchone()[0]
         if total + len(raw) > MAX_TOTAL_BYTES:
             raise ValueError('服务器临时文件空间已满')
         path = ROOT / identifier
@@ -63,7 +66,7 @@ def save(owner, conversation, artifact):
             output.write(raw)
         try:
             expires = now + TTL
-            db.execute('INSERT INTO artifacts VALUES (?,?,?,?,?,?,?)', (identifier, owner, conversation, name, mime, len(raw), expires))
+            db.execute('INSERT INTO artifacts VALUES (%s,%s,%s,%s,%s,%s,%s)', (identifier, owner, conversation, name, mime, len(raw), expires))
             db.commit()
         except Exception:
             path.unlink(missing_ok=True)
@@ -75,16 +78,14 @@ def lookup(identifier, owner, conversation, now=None):
     if not ID.fullmatch(identifier):
         return None
     now = int(time.time()) if now is None else now
-    with closing(connect()) as db:
-        row = db.execute('SELECT name,mime,size,expires FROM artifacts WHERE id=? AND owner=? AND conversation=? AND expires>?', (identifier, owner, conversation, now)).fetchone()
+    with connect() as db:
+        row = db.execute('SELECT name,mime,size,expires FROM artifacts WHERE id=%s AND owner=%s AND conversation=%s AND expires>%s', (identifier, owner, conversation, now)).fetchone()
     path = ROOT / identifier
     return (row, path) if row and path.is_file() else None
 
 
 def delete_conversation(owner, conversation):
-    with closing(connect()) as db:
-        rows = db.execute('SELECT id FROM artifacts WHERE owner=? AND conversation=?', (owner, conversation)).fetchall()
-        db.execute('DELETE FROM artifacts WHERE owner=? AND conversation=?', (owner, conversation))
-        db.commit()
+    with connect() as db:
+        rows = db.execute('DELETE FROM artifacts WHERE owner=%s AND conversation=%s RETURNING id', (owner, conversation)).fetchall()
     for (identifier,) in rows:
         (ROOT / identifier).unlink(missing_ok=True)
