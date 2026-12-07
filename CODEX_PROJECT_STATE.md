@@ -21,6 +21,10 @@
 
 ## 最近完成的工作
 
+本次跟进（2026-12-07）：服务器复现 Node 测试 30 通过、2 失败，原因是测试仍使用旧 SQLite 接口和未适配新增 PostgreSQL 导入。本地已修复 `security-entrypoints.test.cjs`、`visitor-analytics.test.cjs`；新增锁定的开发依赖 `@electric-sql/pglite`，使用内存 PostgreSQL 执行实际 schema 与统计 SQL，不连接生产数据库。保留原断言，并补充异步管理员限流拒绝、每日工具统计和事务回滚验证。完整 Node 套件现为 32 通过、0 失败、0 跳过；ESLint、TypeScript、Next.js 生产构建均通过。修复尚待提交推送及服务器拉取；SSH 先运行 `cd ~/ristoolservice`、`git pull --ff-only`、`pnpm install --frozen-lockfile`、`pnpm lint`、`pnpm exec tsc --noEmit`、`node --test tests/*.test.cjs AI_OneAPI/tests/*.test.cjs`。通过后继续迁移文档中的停写备份、导入、构建和重启流程。Python 测试隔离仍未适配，Docker/真实 PostgreSQL 17 迁移演练仍待完成，Node 测试通过不代表迁移验收完成。
+
+以下为迁移初次提交及此前功能的记录，其中初次提交的两项 Node 测试失败已由本次跟进修复。
+
 0. 主站、聊天记录和文件索引已在临时 PostgreSQL 17.12 实例复验。用合成记录演练了三个库共 14 张表的导入，包括模拟 One API 表、序列和布尔值。主站统计、并发额度预留与退款、管理员限流通过。Python 使用逐例清表的临时运行器，32 项通过，3 项平台相关用例跳过。ESLint、TypeScript、锁文件、Compose 配置和生产构建通过。仓库原有 Node 套件 30 项通过、2 项失败（旧 SQLite 统计接口及测试加载器）。测试文件没有改动。已将日常 One API 库检查和备份切换到 PostgreSQL。Docker 守护进程未运行，尚未实测 One API 镜像、容器备份与生产快照迁移。线上仍待切换。详见 [迁移指南](POSTGRES_MIGRATION.md)。
    部署顺序：本机提交推送；服务器 `git pull --ff-only`；停止 PM2 主站及 AI 写入服务；导出各处 SQLite 数据并保留生成文件卷；合并 Compose 配置、填写私有 DSN；启动 PostgreSQL；用无端口 One API 容器初始化空 PG schema；运行 `AI_OneAPI/scripts/migrate_postgres.py`；验证条数；构建启动 AI 服务及主站。完整命令和回退步骤在迁移文档。
 

@@ -73,7 +73,9 @@ For a new installation there is no SQLite export. Set the environment values, st
 
 ## Verification
 
-The original repository tests still target SQLite. At the user's request, the PostgreSQL test-file changes were removed from the upload set. The commands below currently fail on those legacy tests; update or replace them before production deployment, then run them with an isolated PostgreSQL test database.
+The Node tests now support the PostgreSQL implementation. Install development dependencies before running them. The analytics test uses the pinned `@electric-sql/pglite` development dependency to execute the application's schema and queries in an isolated, in-memory PostgreSQL engine; it does not connect to `DATABASE_URL` or modify production data. It retains the IP, retention, aggregation, authentication and rate-limit checks, and verifies asynchronous routes and transaction rollback. The security-entrypoint test rejects unexpected database access and checks the asynchronous login limiter.
+
+These tests do not verify the networked `pg` connection pool, multi-connection concurrency, the One API image or migration of production snapshots. Rehearse those against a separate PostgreSQL 17 instance before production cutover.
 
 ```bash
 pnpm install --frozen-lockfile
@@ -83,7 +85,7 @@ node --test tests/*.test.cjs AI_OneAPI/tests/*.test.cjs
 pnpm build
 ```
 
-For Python tests use an isolated PostgreSQL database via `DATABASE_URL`, the AI service dependencies and `psycopg[binary]`. Reset conversations and artifacts between test cases. The original test harness assumes each temporary directory has its own SQLite database.
+The Python test harness still assumes each temporary directory has its own SQLite database and is not yet adapted. Before using the command below, update its setup/teardown to initialize and reset conversations and artifacts between cases in an isolated PostgreSQL database. Install the AI service dependencies and `psycopg[binary]`. Never set its `DATABASE_URL` to a production database; merely setting a DSN does not fix test isolation.
 
 ```bash
 python -m unittest discover -s AI_OneAPI/tests -p 'test_*.py'

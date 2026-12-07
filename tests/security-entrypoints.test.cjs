@@ -9,9 +9,11 @@ function load(file, mocks) {
 }
 (async()=>{
     const guard=load('src/lib/request-guard.ts',{'./visitor-analytics':{getVisitorIp:()=>null}});
-    let retry=0, quota=0, verified=0, loginAttempts=0;
+    let retry=0, quota=0, verified=0, loginAttempts=0, databaseCalls=0;
+    const unexpectedDatabase=()=>{databaseCalls++;throw Error('unexpected database access');};
     const guarded={...guard,requestRetryAfter:()=>retry};
     const translate=load('src/app/api/translate/route.ts',{
+        '../../../lib/postgres':{initializeDatabase:unexpectedDatabase,postgres:unexpectedDatabase},
         '../../../lib/request-guard':guarded,
         '../../../lib/translation-limit':{MAX_TRANSLATION_CHARACTERS:2000,reserveTranslationUsage:()=>{quota++;throw Error('unexpected quota');}},
         '../../../lib/pronunciation':{},
@@ -21,10 +23,11 @@ function load(file, mocks) {
     assert.equal((await post('{')).status,400);
     retry=12;
     const limited=await post('{}'); assert.equal(limited.status,429);assert.equal(limited.headers.get('retry-after'),'12');
-    assert.equal(quota,0);retry=0;
+    assert.equal(quota,0);assert.equal(databaseCalls,0);retry=0;
+    let allowLogin=true;
     const login=load('src/app/(page)/page_admin_login/actions.ts',{
         '../../../lib/request-guard':guarded,
-        '../../../lib/admin-login-limit':{allowAdminLoginAttempt:()=>{loginAttempts++;return true;}},
+        '../../../lib/admin-login-limit':{allowAdminLoginAttempt:async()=>{loginAttempts++;return allowLogin;}},
         '../../../lib/admin-auth':{verifyAdminCredentials:async()=>{verified++;return false;}},
         'next/navigation':{redirect:()=>{throw Error('unexpected redirect');}},
         'next/headers':{headers:async()=>new Headers()},
@@ -37,5 +40,8 @@ function load(file, mocks) {
     form.delete('username');form.set('username','admin');
     assert.match((await login.loginAdmin({error:''},form)).error,/错误/);
     assert.equal(verified,1);assert.equal(loginAttempts,1);
+    allowLogin=false;
+    assert.match((await login.loginAdmin({error:''},form)).error,/尝试次数过多/);
+    assert.equal(verified,1);assert.equal(loginAttempts,2);
     console.log('PASS: translation 413/400/429 before quota, Retry-After, login throttling/size/duplicate fields before credential hashing; valid login path preserved.');
 })().catch(error=>{console.error(error);process.exitCode=1;});

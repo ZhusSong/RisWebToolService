@@ -22,7 +22,7 @@
     "three": "^0.186.1"
   },
   "devDependencies": {
-    "better-sqlite3": "^13.0.3",
+    "@electric-sql/pglite": "0.6.1",
     "@tailwindcss/postcss": "^4",
     "@types/better-sqlite3": "^9.6.0",
     "@types/node": "^20",
@@ -30,6 +30,7 @@
     "@types/react": "^19",
     "@types/react-dom": "^19",
     "@types/three": "^0.186.0",
+    "better-sqlite3": "^13.0.3",
     "eslint": "^9",
     "eslint-config-next": "16.3.5",
     "tailwindcss": "^4",
