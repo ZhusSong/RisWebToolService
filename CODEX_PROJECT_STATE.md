@@ -12,14 +12,25 @@
 
 ## 项目与部署
 
-- 主站：Next.js，服务器仓库为 `~/ristoolservice`，构建后由 PM2 运行。
-- AI 中转站：仓库目录 `AI_OneAPI/`，服务器运行目录 `/opt/ristool-ai`，Docker Compose 管理 `one-api`、`history`、`files`、`converter`。
+- 主站：Next.js，服务器仓库为 `~/ristoolservice`，构建后由 PM2 进程 `ristoolservice`（ID 0）运行。
+- AI 中转站：仓库目录 `AI_OneAPI/`，服务器运行目录 `/opt/ristool-ai`，Docker Compose 管理 `postgres`、`one-api`、`history`、`files`、`converter`。
 - AI 页面是 `/opt/ristool-ai/web` 下的静态文件；仅改页面时，从仓库的 `AI_OneAPI/web/.` 复制过去，通常不需重建容器。
 - 文件服务代码从仓库 `AI_OneAPI/files/` 复制到 `/opt/ristool-ai/files/` 后，需要 `sudo docker compose build files` 和 `sudo docker compose up -d --no-deps files`。
 - 部署前先在本机提交并推送；服务器在 `~/ristoolservice` 执行 `git pull --ff-only`。
 - 线上 `.env`、`data/` 和 Compose 自定义设置不得被仓库示例覆盖。
 
 ## 最近完成的工作
+
+### PostgreSQL 生产切换已完成（2026-12-07）
+
+- 用户在 SSH 执行了备份、配置合并、history/files 镜像及主站构建。PostgreSQL 17 容器已启动，三个库 `ristool_main`、`ristool_ai`、`ristool_oneapi` 均可连接，端口仅绑定 `127.0.0.1:5432`。One API 仍为 v0.6.10，临时无公开端口容器初始化七张表后已停止并移除。
+- 使用构建后的 files 镜像执行 `migrate_postgres.py`，通过标准输入传递配置、不输出密码；三个数据库共 14 张表导入成功并通过源库完整性、行数校验。导入时有 2 个账号、1 个渠道、1 个令牌、20 条 One API 日志、5 条会话、471 条统计事件、74 条访客日统计。文件索引源表为 0 行。原文件卷保留。
+- 备份目录：`~/ristool-before-pg-20261207-013734`。六个旧 SQLite 数据库位于 `main-data/`、`ai-data/`（包含文件内容备份）；三个导入后的 PostgreSQL 自定义格式备份为 `ristool_main.dump`、`ristool_ai.dump`、`ristool_oneapi.dump`。配置备份也在该私有目录。旧库及旧镜像继续保留，不重复执行首次导入脚本。
+- AI 服务已用 `docker compose up -d --no-build --wait --wait-timeout 120 one-api history files converter` 恢复，One API、history、files HTTP 健康检查通过。主站已执行 `pm2 restart ristoolservice --update-env`，带重试的首页检查通过，并已 `pm2 save`。启动初次连接被拒绝后重试成功；PM2 最终显示 online，用户报告的当时服务器内存使用率约 50%。
+- 用户明确确认“主站管理员与 AI 站日志功能均正常”。翻译、聊天新增/编辑/删除、文件生成/下载/转换，以及渠道/令牌余额逐项核对，尚未收到全部验收反馈；不要把这些未反馈功能记录为已验证。Python 测试隔离仍需适配。常规服务器测试使用 `pnpm test`，PGlite 集成测试留在开发机/CI。
+- 本次业务部署已经完成。交接记录提交推送后，服务器只需 `cd ~/ristoolservice && git pull --ff-only` 同步文档，无需再次构建或重启。日常发布仍按实际代码改动决定构建与服务重启，不能把首次迁移流程当成日常更新重复执行。
+
+以下为迁移前排查记录；其中“待切换/待迁移”的历史描述已由上述部署结果更新。
 
 迁移复核（2026-12-07）：运行时 `src/`、`AI_OneAPI/history/`、`AI_OneAPI/files/` 已使用 PostgreSQL；剩余 SQLite 调用在旧库导入/备份辅助函数和旧测试中。One API v0.6.10 上游 `model/main.go` 已核对，`SQL_DSN` 必须以 `postgres://` 开头才能选择 PostgreSQL。五个相关 Python 文件语法检查通过；本次尚无 Docker/原生 PostgreSQL 17 环境，不能把静态检查、32 项常规测试和 1 项 PGlite 集成测试通过当作整站生产迁移验收。用户提供的服务器 Compose 列表只有 converter/files/history/one-api 四个旧容器，没有 postgres，One API 镜像为 v0.6.10；PM2 进程名称尚未提供。正式切换需先提交本地低内存测试修复，再停写备份、保留旧镜像与文件卷、合并私有 Compose 配置，分开构建 history/files 和主站以控制 2 GiB 服务器内存峰值，初始化空 PostgreSQL/One API schema 后导入并验收。服务器仓库可能已拉取迁移提交，因此回退不能把当前 Git HEAD 当成 SQLite 版本；最后一个迁移前提交为 `43d8e9f`，还需恢复旧 Compose 和镜像。Python 测试隔离仍待适配。
 
